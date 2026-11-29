@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
-FROM php:8.5-fpm-alpine@sha256:4c2818074ec49f6abe46620f3965e0cb75bc3a5f2b417edd1aacaba6f091c40e
+FROM php:8.5-fpm-alpine@sha256:51414d5291758fe27f58a64c7e8a078465d32cc7dcef7bda803f5b36019802e0
 RUN apk add --no-cache libcurl libsodium \
     && apk add --no-cache --virtual .mcp-build-deps curl-dev libsodium-dev \
     && docker-php-ext-install curl sodium \
