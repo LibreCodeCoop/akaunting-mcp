@@ -63,15 +63,18 @@ final class HttpSmokeIntegrationTest extends TestCase
     }
 
     /** @return array{auth:list<string>,tokens:array<string,mixed>,params:array<string,mixed>} */
-    private function authorize(): array
+    private function authorize(bool $direct = false): array
     {
         $verifier = str_repeat('A', 43);
         $challengeHash = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
+        $client = $direct ? 'claude-web-synthetic' : 'synthetic-client';
+        $redirect = $direct ? 'https://claude.ai/api/mcp/auth_callback' : 'https://chatgpt.com/connector/oauth/synthetic';
+        $mcpPath = $direct ? '/akaunting-mcp/mcp' : '/mcp';
         $params = [
-            'response_type'=>'code', 'client_id'=>'synthetic-client',
-            'redirect_uri'=>'https://chatgpt.com/connector/oauth/synthetic',
+            'response_type'=>'code', 'client_id'=>$client,
+            'redirect_uri'=>$redirect,
             'scope'=>'mcp:read', 'code_challenge_method'=>'S256', 'code_challenge'=>$challengeHash,
-            'resource'=>'https://api.openai.com/v1/mcp/tunnel_synthetic',
+            'resource'=>$direct ? 'https://localhost/akaunting-mcp/mcp' : 'https://api.openai.com/v1/mcp/tunnel_synthetic',
             'state'=>'synthetic-state-0123456789',
         ];
         [$status, $responseHeaders, $html] = self::httpRequest('/mcp-auth/authorize?'.http_build_query($params));
@@ -95,20 +98,57 @@ final class HttpSmokeIntegrationTest extends TestCase
             && ($returned['iss'] ?? null) === 'https://localhost/mcp-auth', 'oauth_login_redirect');
 
         [$status, , $body] = self::httpRequest('/mcp-auth/token', 'POST', http_build_query([
-            'grant_type'=>'authorization_code', 'client_id'=>'synthetic-client',
-            'redirect_uri'=>'https://chatgpt.com/connector/oauth/synthetic',
+            'grant_type'=>'authorization_code', 'client_id'=>$client,
+            'redirect_uri'=>$redirect,
             'code'=>$returned['code'], 'code_verifier'=>$verifier,
         ], '', '&', PHP_QUERY_RFC3986), ['Content-Type: application/x-www-form-urlencoded']);
         $tokens = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
         self::assertTrue($status === 200 && is_string($tokens['access_token'] ?? null)
             && is_string($tokens['refresh_token'] ?? null), 'oauth_code_exchange');
         $auth = ['Authorization: Bearer '.$tokens['access_token']];
-        $who = self::jsonMessage('/mcp', ['jsonrpc'=>'2.0','id'=>3,'method'=>'tools/call',
+        $who = self::jsonMessage($mcpPath, ['jsonrpc'=>'2.0','id'=>3,'method'=>'tools/call',
             'params'=>['name'=>'akaunting_whoami','arguments'=>new stdClass()]], $auth);
         $identity = json_decode($who['result']['content'][0]['text'] ?? '{}',true,16,JSON_THROW_ON_ERROR);
         self::assertTrue(($identity['authenticated'] ?? false) === true &&
             ($identity['writes_enabled'] ?? false) === true && ($identity['human_approval_required'] ?? false), 'oauth_authenticated_whoami');
         return ['auth'=>$auth,'tokens'=>$tokens,'params'=>$params];
+    }
+
+    public function testDirectHttpsResourceRequiresItsOwnAudience(): void
+    {
+        $initialize = json_encode(['jsonrpc'=>'2.0','id'=>1,'method'=>'initialize','params'=>[
+            'protocolVersion'=>'2025-06-18','capabilities'=>new stdClass(),
+            'clientInfo'=>['name'=>'synthetic','version'=>'1'],
+        ]], JSON_THROW_ON_ERROR);
+        // Unlike the private tunnel, every unauthenticated call gets 401 + RFC 9728 pointer.
+        [$status, $headers] = self::httpRequest('/akaunting-mcp/mcp', 'POST', $initialize, ['Content-Type: application/json']);
+        self::assertTrue($status === 401 && str_contains($headers,
+            'resource_metadata="https://localhost/.well-known/oauth-protected-resource/akaunting-mcp/mcp"'), 'public_mcp_requires_oauth');
+        [$status, , $metadata] = self::httpRequest('/.well-known/oauth-protected-resource/akaunting-mcp/mcp');
+        $metadata = json_decode($metadata, true, 32, JSON_THROW_ON_ERROR);
+        self::assertTrue($status === 200 && ($metadata['resource'] ?? null) === 'https://localhost/akaunting-mcp/mcp'
+            && ($metadata['authorization_servers'] ?? null) === ['https://localhost/mcp-auth'], 'public_protected_metadata');
+        [$status] = self::httpRequest('/akaunting-mcp/mcp', 'POST', $initialize,
+            ['Host: attacker.example.invalid', 'Content-Type: application/json']);
+        self::assertTrue($status === 404, 'public_mcp_host_rejected');
+        [$status] = self::httpRequest('/other-segment/mcp', 'POST', $initialize, ['Content-Type: application/json']);
+        self::assertTrue($status === 404, 'public_mcp_unknown_path');
+
+        $tunnel = $this->authorize();
+        [$status] = self::httpRequest('/akaunting-mcp/mcp', 'POST', $initialize,
+            ['Content-Type: application/json', ...$tunnel['auth']]);
+        self::assertTrue($status === 401, 'tunnel_token_rejected_on_public_resource');
+
+        $direct = $this->authorize(true);
+        $tools = self::jsonMessage('/akaunting-mcp/mcp', ['jsonrpc'=>'2.0','id'=>4,'method'=>'tools/list'], $direct['auth']);
+        $execute = array_values(array_filter($tools['result']['tools'] ?? [],
+            static fn(array $tool): bool => $tool['name'] === 'akaunting_execute_prepared_mutation'));
+        self::assertTrue(($execute[0]['annotations']['destructiveHint'] ?? null) === true
+            && ($execute[0]['annotations']['readOnlyHint'] ?? null) === false, 'public_write_tool_requires_host_confirmation');
+        // A direct-client token is never a tunnel identity.
+        $challenge = self::jsonMessage('/mcp', ['jsonrpc'=>'2.0','id'=>5,'method'=>'tools/call',
+            'params'=>['name'=>'akaunting_whoami','arguments'=>new stdClass()]], $direct['auth']);
+        self::assertTrue(($challenge['result']['isError'] ?? null) === true, 'public_token_rejected_on_tunnel');
     }
 
     public function testOAuthMetadataAndUnauthenticatedBoundary(): void

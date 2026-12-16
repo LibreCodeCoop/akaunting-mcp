@@ -264,13 +264,18 @@ try {
     // OAuth request values, redirect URLs, state, PKCE, codes or credentials.
     if (isset($config, $oauth, $issuerPath) && ($method ?? '') === 'GET'
         && ($path ?? '') === $issuerPath.'/authorize') {
+        $requested = is_string($_GET['client_id'] ?? null) ? $_GET['client_id'] : null;
+        $isPublicClient = $requested !== null && $config->publicResource !== null
+            && array_key_exists($requested, $config->publicClients);
+        $knownRedirect = $isPublicClient ? $config->publicClients[$requested]
+            : ($requested !== null && hash_equals($config->oauthClientId, $requested) ? $config->oauthRedirectUri : null);
+        $boundResource = $isPublicClient ? $config->publicResource : $config->resource;
         $expected = [
             'response_type' => ($_GET['response_type'] ?? null) === 'code',
-            'client_id' => is_string($_GET['client_id'] ?? null)
-                && hash_equals($config->oauthClientId, $_GET['client_id']),
-            'redirect_uri' => ($_GET['redirect_uri'] ?? null) === $config->oauthRedirectUri,
+            'client_id' => $knownRedirect !== null,
+            'redirect_uri' => $knownRedirect !== null && ($_GET['redirect_uri'] ?? null) === $knownRedirect,
             'scope' => ($_GET['scope'] ?? null) === 'mcp:read',
-            'resource' => !array_key_exists('resource', $_GET) || $_GET['resource'] === $config->resource,
+            'resource' => !array_key_exists('resource', $_GET) || $_GET['resource'] === $boundResource,
             'code_challenge_method' => ($_GET['code_challenge_method'] ?? null) === 'S256',
             'code_challenge' => is_string($_GET['code_challenge'] ?? null)
                 && preg_match('/^[a-zA-Z0-9_-]{43}$/D', $_GET['code_challenge']) === 1,

@@ -235,6 +235,14 @@ for path in mcp oauth/token healthz; do
     exit 1
   fi
 done
+# The optional direct HTTPS resource stays closed while it is not configured.
+response=$(compose exec -T oauth-edge wget -T 4 -t 1 -S \
+  --header='Host: accounting.example.invalid' --post-data='{}' \
+  -O /dev/null "http://127.0.0.1:8081/akaunting-mcp/mcp" 2>&1 || true)
+if [[ "$response" != *"404 Not Found"* ]]; then
+  echo "FAIL: OAuth edge served the public MCP resource without its profile" >&2
+  exit 1
+fi
 response=$(compose exec -T oauth-edge wget -T 4 -t 1 -S \
   --header='Host: attacker.example.invalid' -O /dev/null \
   http://127.0.0.1:8081/.well-known/oauth-authorization-server/akaunting-mcp-auth 2>&1 || true)
