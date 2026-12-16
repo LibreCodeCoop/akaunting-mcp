@@ -19,7 +19,16 @@ header('Content-Type: application/json');
 try {
     $config = Config::fromEnvironment();
     $host = strtolower(explode(':',(string)($_SERVER['HTTP_HOST'] ?? ''))[0]);
-    if (!in_array($host, $config->allowedHosts,true)) {
+    // Set only by the public edge (oauth.conf).
+    $public = ($_SERVER['AKAUNTING_MCP_EDGE'] ?? '') === 'public';
+    if ($public) {
+        $publicResource = $config->publicResource;
+        if ($publicResource === null || $host !== parse_url($publicResource, PHP_URL_HOST)
+            || !in_array(parse_url('https://'.(string)($_SERVER['HTTP_HOST'] ?? ''), PHP_URL_PORT), [null, 443], true)) {
+            http_response_code(404);
+            exit;
+        }
+    } elseif (!in_array($host, $config->allowedHosts,true)) {
         http_response_code(421);
         exit;
     }
@@ -31,12 +40,14 @@ try {
     $oauth = new OAuth($config,$store,new Api($config));
     $path = (string)parse_url($_SERVER['REQUEST_URI'] ?? '',PHP_URL_PATH);
     $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
-    if ($method === 'GET' && $path === '/.well-known/oauth-protected-resource/mcp') {
+    $resourceUri = $public ? (string)$config->publicResource : $config->resource;
+    $mcpPath = $public ? (string)parse_url($resourceUri, PHP_URL_PATH) : '/mcp';
+    if ($method === 'GET' && $path === '/.well-known/oauth-protected-resource'.$mcpPath) {
         header('Content-Type: application/json');
-        echo json_encode($oauth->protectedMetadata(), JSON_THROW_ON_ERROR);
+        echo json_encode($oauth->protectedMetadata($resourceUri), JSON_THROW_ON_ERROR);
         exit;
     }
-    if ($path !== '/mcp') {
+    if ($path !== $mcpPath) {
         http_response_code(404);
         exit;
     }
@@ -49,17 +60,17 @@ try {
     if (!is_string($raw)) {
         throw new RuntimeException('Missing request body');
     }
-    $resource = parse_url($config->resource);
+    $resource = parse_url($resourceUri);
     $metadataUrl = $resource['scheme'].'://'.$resource['host'].'/.well-known/oauth-protected-resource'.($resource['path'] ?? '');
     $request = json_decode($raw, true, 24);
     // Handshake and tool metadata are public to the private tunnel only.
     // Financial records remain inaccessible until personal OAuth completes.
-    $discoveryOrLinking = is_array($request) && ($request['jsonrpc'] ?? null) === '2.0'
+    $discoveryOrLinking = !$public && is_array($request) && ($request['jsonrpc'] ?? null) === '2.0'
         && in_array($request['method'] ?? null,
             ['initialize','ping','tools/list','tools/call','notifications/initialized'], true);
     $subject = null;
     try {
-        $subject = $oauth->bearer($_SERVER['HTTP_AUTHORIZATION'] ?? '');
+        $subject = $oauth->bearer($_SERVER['HTTP_AUTHORIZATION'] ?? '', $resourceUri);
     } catch (\Throwable) {
         if (!$discoveryOrLinking) {
             http_response_code(401);

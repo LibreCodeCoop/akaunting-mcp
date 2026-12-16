@@ -49,6 +49,8 @@ final class ConfigurationBehaviorTest extends TestCase
             'OPENAI_TUNNEL_ID'=>$tunnel,
             'MCP_ALLOW_SEPARATE_ISSUER_HOST'=>'false',
             'AKAUNTING_ALLOW_INSECURE_LOOPBACK'=>'false',
+            'MCP_PUBLIC_RESOURCE_URI'=>'',
+            'MCP_PUBLIC_OAUTH_CLIENTS'=>'',
         ],$overrides);
         $before=[];
         foreach($environment as $key=>$value) {
@@ -97,6 +99,68 @@ final class ConfigurationBehaviorTest extends TestCase
     public function testUnsafeConfigurationIsRejectedBeforeServingRequests(array $overrides): void
     {
         $this->withEnvironment($overrides,function(): void {
+            $this->expectException(RuntimeException::class);
+            Config::fromEnvironment();
+        });
+    }
+
+    public function testPublicProfileIsDisabledByDefaultAndBindsClientsWhenConfigured(): void
+    {
+        $this->withEnvironment([],function(): void {
+            $config=Config::fromEnvironment();
+            self::assertNull($config->publicResource);
+            self::assertSame([],$config->publicClients);
+        });
+        $this->withEnvironment([
+            'MCP_PUBLIC_RESOURCE_URI'=>'https://accounting.example.invalid/akaunting-mcp/mcp',
+            'MCP_PUBLIC_OAUTH_CLIENTS'=>'claude-web-synthetic=https://claude.ai/api/mcp/auth_callback,'
+                .' claude-code-synthetic=http://localhost:33418/callback',
+        ],function(): void {
+            $config=Config::fromEnvironment();
+            // The tunnel resource required in production is unchanged.
+            self::assertSame('https://api.openai.com/v1/mcp/tunnel_0123456789abcdef0123456789abcdef',$config->resource);
+            self::assertSame('https://accounting.example.invalid/akaunting-mcp/mcp',$config->publicResource);
+            self::assertSame([
+                'claude-web-synthetic'=>'https://claude.ai/api/mcp/auth_callback',
+                'claude-code-synthetic'=>'http://localhost:33418/callback',
+            ],$config->publicClients);
+        });
+    }
+
+    public static function invalidPublicProfiles(): array
+    {
+        $resource='https://accounting.example.invalid/akaunting-mcp/mcp';
+        $client='claude-web-synthetic=https://claude.ai/api/mcp/auth_callback';
+        return [
+            'resource without clients' => [$resource,''],
+            'clients without resource' => ['',$client],
+            'insecure resource' => ['http://accounting.example.invalid/akaunting-mcp/mcp',$client],
+            'foreign resource host' => ['https://other.example.invalid/akaunting-mcp/mcp',$client],
+            'resource with port' => ['https://accounting.example.invalid:8443/akaunting-mcp/mcp',$client],
+            'resource with query' => [$resource.'?x=1',$client],
+            'resource outside a dedicated segment' => ['https://accounting.example.invalid/mcp',$client],
+            'resource under the issuer path' => ['https://accounting.example.invalid/mcp-auth/mcp',$client],
+            'reused ChatGPT client' => [$resource,'synthetic-client=https://claude.ai/api/mcp/auth_callback'],
+            'duplicate client' => [$resource,$client.','.$client],
+            'short client id' => [$resource,'short=https://claude.ai/api/mcp/auth_callback'],
+            'entry without redirect' => [$resource,'claude-web-synthetic'],
+            'plain HTTP remote redirect' => [$resource,'claude-web-synthetic=http://claude.ai/api/mcp/auth_callback'],
+            'loopback without fixed port' => [$resource,'claude-code-synthetic=http://localhost/callback'],
+            'loopback privileged port' => [$resource,'claude-code-synthetic=http://localhost:80/callback'],
+            'loopback other path' => [$resource,'claude-code-synthetic=http://localhost:33418/other'],
+            'non-loopback HTTP host' => [$resource,'claude-code-synthetic=http://192.0.2.1:33418/callback'],
+            'redirect with query' => [$resource,'claude-web-synthetic=https://claude.ai/api/mcp/auth_callback?x=1'],
+            'custom scheme' => [$resource,'cursor-synthetic=cursor://anysphere.cursor-mcp/oauth/callback'],
+        ];
+    }
+
+    #[DataProvider('invalidPublicProfiles')]
+    public function testUnsafePublicProfileIsRejectedBeforeServingRequests(string $resource, string $clients): void
+    {
+        $this->withEnvironment([
+            'MCP_PUBLIC_RESOURCE_URI'=>$resource,
+            'MCP_PUBLIC_OAUTH_CLIENTS'=>$clients,
+        ],function(): void {
             $this->expectException(RuntimeException::class);
             Config::fromEnvironment();
         });

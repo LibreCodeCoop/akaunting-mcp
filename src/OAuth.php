@@ -30,10 +30,10 @@ final class OAuth
         ];
     }
 
-    public function protectedMetadata(): array
+    public function protectedMetadata(?string $resource = null): array
     {
         return [
-            'resource'=>$this->config->resource,
+            'resource'=>$resource ?? $this->config->resource,
             'authorization_servers'=>[$this->config->issuer],
             'scopes_supported'=>['mcp:read'],
         ];
@@ -41,15 +41,13 @@ final class OAuth
 
     public function start(array $query, string $ip = 'unknown'): array
     {
-        // Some ChatGPT connections omit the RFC 8707 resource indicator. As this
-        // broker has exactly one configured MCP audience, omission resolves only
-        // to that audience. Explicitly supplied mismatched values are rejected.
+        // Each client has one audience; an omitted resource resolves to it.
+        $client = $this->client($query['client_id'] ?? null, $query['redirect_uri'] ?? null);
         if (($query['response_type'] ?? null) !== 'code' || ($query['scope'] ?? '') !== 'mcp:read'
             || ($query['code_challenge_method'] ?? '') !== 'S256'
-            || (array_key_exists('resource', $query) && $query['resource'] !== $this->config->resource)) {
+            || (array_key_exists('resource', $query) && $query['resource'] !== $client['resource'])) {
             throw new RuntimeException('Unsupported OAuth request');
         }
-        $this->client($query['client_id'] ?? null, $query['redirect_uri'] ?? null);
         $challenge = $query['code_challenge'] ?? null;
         $state = $query['state'] ?? null;
         if (!is_string($challenge) || !preg_match('/^[a-zA-Z0-9_-]{43}$/D', $challenge)
@@ -58,7 +56,7 @@ final class OAuth
         }
         $ticket = self::random();
         $csrf = self::random();
-        $this->store->state(function (array &$db) use ($ticket, $csrf, $state, $challenge, $ip): void {
+        $this->store->state(function (array &$db) use ($ticket, $csrf, $state, $challenge, $ip, $client): void {
             $remote = hash_hmac('sha256', $ip, $this->config->encryptionKey);
             $window = $db['authorize_attempts'][$remote] ?? ['count'=>0,'expires'=>time()+60];
             if (($window['expires'] ?? 0) < time()) {
@@ -69,8 +67,9 @@ final class OAuth
             }
             $db['authorize_attempts'][$remote] = ['count'=>$window['count']+1,'expires'=>$window['expires']];
             $db['tickets'][self::digest($ticket)] = [
-                'client'=>$this->config->oauthClientId,
-                'redirect'=>$this->config->oauthRedirectUri,
+                'client'=>$client['id'],
+                'redirect'=>$client['redirect'],
+                'resource'=>$client['resource'],
                 'challenge'=>$challenge,
                 'state'=>$state,
                 'csrf'=>self::digest($csrf),
@@ -122,6 +121,7 @@ final class OAuth
                 unset($db['tickets'][$key]);
                 $db['codes'][self::digest($code)] = [
                     'client'=>$entry['client'], 'redirect'=>$entry['redirect'],
+                    'resource'=>$entry['resource'] ?? $this->config->resource,
                     'challenge'=>$entry['challenge'], 'subject'=>$subject,
                     'expires'=>time()+120,
                 ];
@@ -140,23 +140,21 @@ final class OAuth
     /** Redirect an invalid authorization request only to the pre-registered client callback. */
     public function authorizationError(array $query): string
     {
-        $this->client($query['client_id'] ?? null, $query['redirect_uri'] ?? null);
+        $client = $this->client($query['client_id'] ?? null, $query['redirect_uri'] ?? null);
         $state = $query['state'] ?? null;
         if (!is_string($state) || strlen($state) < 16 || strlen($state) > 512) {
             throw new RuntimeException('Invalid OAuth error state');
         }
-        return $this->config->oauthRedirectUri.'?'.http_build_query([
+        return $client['redirect'].'?'.http_build_query([
             'error'=>'invalid_request', 'state'=>$state, 'iss'=>$this->config->issuer,
         ], '', '&', PHP_QUERY_RFC3986);
     }
 
     public function token(array $form): array
     {
-        $this->client($form['client_id'] ?? null, $this->config->oauthRedirectUri);
-        // Token audience is always the configured resource, never user input.
-        // Allow omission for the single-audience ChatGPT client, but reject
-        // supplied mismatches to prevent cross-resource token confusion.
-        if (array_key_exists('resource', $form) && $form['resource'] !== $this->config->resource) {
+        $client = $this->registration($form['client_id'] ?? null);
+        // Audience is the client's bound resource, never user input.
+        if (array_key_exists('resource', $form) && $form['resource'] !== $client['resource']) {
             throw new RuntimeException('Invalid resource audience');
         }
         if (($form['grant_type'] ?? null) === 'authorization_code') {
@@ -164,7 +162,7 @@ final class OAuth
             $verifier = $form['code_verifier'] ?? null;
             if (!is_string($code) || strlen($code) > 100 || !is_string($verifier)
                 || !preg_match('/^[A-Za-z0-9._~-]{43,128}$/D', $verifier)
-                || ($form['redirect_uri'] ?? null) !== $this->config->oauthRedirectUri) {
+                || ($form['redirect_uri'] ?? null) !== $client['redirect']) {
                 throw new RuntimeException('Invalid code exchange');
             }
             $challenge = self::b64url(hash('sha256',$verifier,true));
@@ -179,7 +177,7 @@ final class OAuth
                 // succeed, so upstream transient errors allow a safe retry.
                 return $entry['subject'];
             });
-            return $this->issue($subject, null, $code, $challenge);
+            return $this->issue($client, $subject, null, $code, $challenge);
         }
         if (($form['grant_type'] ?? null) === 'refresh_token') {
             $refresh = $form['refresh_token'] ?? null;
@@ -189,22 +187,23 @@ final class OAuth
             // Check the token without consuming it. A 429, timeout, or other
             // upstream verification failure must not destroy the only valid
             // refresh token; rotation is committed atomically inside issue().
-            $subject = $this->store->state(function (array &$db) use ($refresh): string {
+            $subject = $this->store->state(function (array &$db) use ($refresh, $client): string {
                 $digest = self::digest($refresh);
                 $entry = $db['refresh'][$digest] ?? null;
                 if (!is_array($entry) || ($entry['expires'] ?? 0) <= time()
-                    || ($entry['client'] ?? '') !== $this->config->oauthClientId
+                    || ($entry['client'] ?? '') !== $client['id']
                     || !is_string($entry['subject'] ?? null)) {
                     throw new RuntimeException('Expired or revoked refresh token');
                 }
                 return $entry['subject'];
             });
-            return $this->issue($subject, $refresh);
+            return $this->issue($client, $subject, $refresh);
         }
         throw new RuntimeException('Unsupported OAuth grant');
     }
 
-    private function issue(string $subject, ?string $previousRefresh = null,
+    /** @param array{id:string,redirect:string,resource:string} $client */
+    private function issue(array $client, string $subject, ?string $previousRefresh = null,
         ?string $previousCode = null, ?string $expectedChallenge = null): array
     {
         $credentials = $this->store->load($subject);
@@ -212,21 +211,22 @@ final class OAuth
         $this->api->verify($credentials['email'], $credentials['password'], $credentials['company_id']);
         $now = time();
         $jwt = self::jwt([
-            'iss'=>$this->config->issuer, 'aud'=>$this->config->resource, 'sub'=>$subject,
-            'scope'=>'mcp:read', 'token_use'=>'access', 'client_id'=>$this->config->oauthClientId,
+            'iss'=>$this->config->issuer, 'aud'=>$client['resource'], 'sub'=>$subject,
+            'scope'=>'mcp:read', 'token_use'=>'access', 'client_id'=>$client['id'],
             'generation'=>$credentials['generation'],
             'iat'=>$now, 'nbf'=>$now, 'exp'=>$now+600, 'jti'=>self::random(),
         ], $this->config->encryptionKey);
         $refresh = self::random();
-        $this->store->state(function (array &$db) use ($refresh, $subject, $previousRefresh, $previousCode, $expectedChallenge): void {
+        $this->store->state(function (array &$db) use ($client, $refresh, $subject, $previousRefresh, $previousCode, $expectedChallenge): void {
             if ($previousCode !== null) {
                 // A code is consumed only when the corresponding refresh token
                 // is stored, both under the same inter-process lock.
                 $oldKey = self::digest($previousCode);
                 $entry = $db['codes'][$oldKey] ?? null;
                 if (!is_array($entry) || ($entry['expires'] ?? 0) <= time()
-                    || ($entry['client'] ?? null) !== $this->config->oauthClientId
-                    || ($entry['redirect'] ?? null) !== $this->config->oauthRedirectUri
+                    || ($entry['client'] ?? null) !== $client['id']
+                    || ($entry['redirect'] ?? null) !== $client['redirect']
+                    || ($entry['resource'] ?? $this->config->resource) !== $client['resource']
                     || ($entry['subject'] ?? null) !== $subject
                     || !is_string($expectedChallenge)
                     || !hash_equals((string)($entry['challenge'] ?? ''), $expectedChallenge)) {
@@ -241,22 +241,23 @@ final class OAuth
                 $oldKey = self::digest($previousRefresh);
                 $entry = $db['refresh'][$oldKey] ?? null;
                 if (!is_array($entry) || ($entry['expires'] ?? 0) <= time()
-                    || ($entry['client'] ?? '') !== $this->config->oauthClientId
+                    || ($entry['client'] ?? '') !== $client['id']
                     || ($entry['subject'] ?? null) !== $subject) {
                     throw new RuntimeException('Expired or revoked refresh token');
                 }
                 unset($db['refresh'][$oldKey]);
             }
             $db['refresh'][self::digest($refresh)] = [
-                'subject'=>$subject, 'client'=>$this->config->oauthClientId,
+                'subject'=>$subject, 'client'=>$client['id'],
                 'expires'=>time()+7*86400,
             ];
         });
         return ['access_token'=>$jwt,'token_type'=>'Bearer','expires_in'=>600,'scope'=>'mcp:read','refresh_token'=>$refresh];
     }
 
-    public function bearer(string $header): string
+    public function bearer(string $header, ?string $expectedResource = null): string
     {
+        $expectedResource ??= $this->config->resource;
         if (!preg_match('/^Bearer ([A-Za-z0-9_.-]{60,4096})$/D', $header, $m)) {
             throw new RuntimeException('Bearer authorization required');
         }
@@ -273,9 +274,14 @@ final class OAuth
         if (!hash_equals(self::b64url(hash_hmac('sha256',$parts[0].'.'.$parts[1],$key,true)), $parts[2])) {
             throw new RuntimeException('Invalid token signature');
         }
-        if (($payload['iss'] ?? null) !== $this->config->issuer || ($payload['aud'] ?? null) !== $this->config->resource
+        $client = null;
+        try {
+            $client = $this->registration($payload['client_id'] ?? null);
+        } catch (RuntimeException) {
+        }
+        if (($payload['iss'] ?? null) !== $this->config->issuer || ($payload['aud'] ?? null) !== $expectedResource
             || ($payload['scope'] ?? null) !== 'mcp:read' || ($payload['token_use'] ?? null) !== 'access'
-            || ($payload['client_id'] ?? null) !== $this->config->oauthClientId
+            || $client === null || $client['resource'] !== $expectedResource
             || !is_int($payload['exp'] ?? null) || $payload['exp'] <= time()
             || !is_int($payload['nbf'] ?? null) || $payload['nbf'] > time()+30
             || !is_int($payload['generation'] ?? null) || !is_string($payload['sub'] ?? null)) {
@@ -318,12 +324,30 @@ final class OAuth
         return $decoded;
     }
 
-    private function client(mixed $id, mixed $redirect): void
+    /** @return array{id:string,redirect:string,resource:string} */
+    private function client(mixed $id, mixed $redirect): array
     {
-        if (!is_string($id) || !is_string($redirect)
-            || !hash_equals($this->config->oauthClientId,$id) || !hash_equals($this->config->oauthRedirectUri,$redirect)) {
+        $client = $this->registration($id);
+        if (!is_string($redirect) || !hash_equals($client['redirect'], $redirect)) {
             throw new RuntimeException('OAuth client not registered');
         }
+        return $client;
+    }
+
+    /** @return array{id:string,redirect:string,resource:string} */
+    private function registration(mixed $id): array
+    {
+        if (is_string($id) && hash_equals($this->config->oauthClientId, $id)) {
+            return ['id'=>$id, 'redirect'=>$this->config->oauthRedirectUri, 'resource'=>$this->config->resource];
+        }
+        if (is_string($id) && $this->config->publicResource !== null) {
+            foreach ($this->config->publicClients as $known => $redirect) {
+                if (hash_equals((string) $known, $id)) {
+                    return ['id'=>$id, 'redirect'=>$redirect, 'resource'=>$this->config->publicResource];
+                }
+            }
+        }
+        throw new RuntimeException('OAuth client not registered');
     }
 
     private static function random(): string

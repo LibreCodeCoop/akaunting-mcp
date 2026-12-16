@@ -22,6 +22,8 @@ export MCP_OAUTH_CLIENT_ID=synthetic-client
 export MCP_OAUTH_REDIRECT_URI=https://chatgpt.com/connector/oauth/synthetic
 export MCP_RESOURCE_URI=https://api.openai.com/v1/mcp/tunnel_synthetic
 export MCP_ALLOWED_HOSTS=localhost,127.0.0.1
+export MCP_PUBLIC_RESOURCE_URI=https://localhost/akaunting-mcp/mcp
+export MCP_PUBLIC_OAUTH_CLIENTS=claude-web-synthetic=https://claude.ai/api/mcp/auth_callback
 export MCP_DATA_DIR="$private_dir/state"
 export MCP_SMOKE_MUTATION_STATE="$private_dir/writes.json"
 printf '[]' > "$MCP_SMOKE_MUTATION_STATE"
