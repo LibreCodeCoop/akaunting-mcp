@@ -32,7 +32,7 @@ services:
     mem_limit: 256m
 
   nginx:
-    image: nginx:1.31.7-alpine3.24@sha256:892bb2152464f0c5d8972593a5f5afaf8054552580b699d95f8ff4af08c2d33d
+    image: nginx:1.31.10-alpine3.24@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
     user: "101:101"
     restart: unless-stopped
     depends_on: [app]
@@ -47,7 +47,7 @@ services:
   # Expose only issuer-specific routes through the EXISTING reverse proxy.
   oauth-edge:
     profiles: ['oauth-edge']
-    image: nginx:1.31.7-alpine3.24@sha256:892bb2152464f0c5d8972593a5f5afaf8054552580b699d95f8ff4af08c2d33d
+    image: nginx:1.31.10-alpine3.24@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
     user: "101:101"
     restart: unless-stopped
     depends_on: [app]
@@ -64,7 +64,7 @@ services:
 
   tunnel:
     profiles: ['chatgpt']
-    image: ghcr.io/openai/tunnel-client:0.0.20@sha256:333005e6f5df2760f1b9f06fe873f5fc629554218f68c91d9cfbfe467d0fb42b
+    image: ghcr.io/openai/tunnel-client:0.0.23@sha256:6142bf2ce43d806076f2feaeb1517c526117febd68a6b458b7b9dc9d3225a1b7
     user: '${APP_UID:-1000}:${APP_GID:-1000}'
     restart: unless-stopped
     # Use a separate network namespace: tunnel-client listens on its own
