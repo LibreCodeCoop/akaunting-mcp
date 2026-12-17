@@ -51,6 +51,7 @@ final class ConfigurationBehaviorTest extends TestCase
             'AKAUNTING_ALLOW_INSECURE_LOOPBACK'=>'false',
             'MCP_PUBLIC_RESOURCE_URI'=>'',
             'MCP_PUBLIC_OAUTH_CLIENTS'=>'',
+            'MCP_PUBLIC_OAUTH_REGISTRATION_PREFIXES'=>'',
         ],$overrides);
         $before=[];
         foreach($environment as $key=>$value) {
@@ -148,7 +149,7 @@ final class ConfigurationBehaviorTest extends TestCase
             'entry without redirect' => [$resource,'claude-web-synthetic'],
             'plain HTTP remote redirect' => [$resource,'claude-web-synthetic=http://claude.ai/api/mcp/auth_callback'],
             'loopback without fixed port' => [$resource,'claude-code-synthetic=http://localhost/callback'],
-            'loopback other path' => [$resource,'claude-code-synthetic=http://localhost:33418/cb'],
+            'loopback short path' => [$resource,'claude-code-synthetic=http://localhost:33418/cb'],
             'loopback privileged port' => [$resource,'claude-code-synthetic=http://localhost:80/callback'],
             'loopback other path' => [$resource,'claude-code-synthetic=http://localhost:33418/other'],
             'non-loopback HTTP host' => [$resource,'claude-code-synthetic=http://192.0.2.1:33418/callback'],
@@ -167,6 +168,35 @@ final class ConfigurationBehaviorTest extends TestCase
             $this->expectException(RuntimeException::class);
             Config::fromEnvironment();
         });
+    }
+
+    public function testRegistrationPrefixesNeedThePublicResourceAndAnHttpsPath(): void
+    {
+        $public = [
+            'MCP_PUBLIC_RESOURCE_URI'=>'https://accounting.example.invalid/akaunting-mcp/mcp',
+            'MCP_PUBLIC_OAUTH_CLIENTS'=>'claude-web-synthetic=https://claude.ai/api/mcp/auth_callback',
+        ];
+        $this->withEnvironment($public + [
+            'MCP_PUBLIC_OAUTH_REGISTRATION_PREFIXES'=>'https://oauth-redirect.googleusercontent.com/r/',
+        ],function(): void {
+            self::assertSame(['https://oauth-redirect.googleusercontent.com/r/'],
+                Config::fromEnvironment()->registrationPrefixes);
+        });
+        foreach ([
+            ['MCP_PUBLIC_OAUTH_REGISTRATION_PREFIXES'=>'https://oauth-redirect.googleusercontent.com/r/'],
+            $public + ['MCP_PUBLIC_OAUTH_REGISTRATION_PREFIXES'=>'http://oauth-redirect.googleusercontent.com/r/'],
+            $public + ['MCP_PUBLIC_OAUTH_REGISTRATION_PREFIXES'=>'https://googleusercontent.com'],
+            $public + ['MCP_PUBLIC_OAUTH_REGISTRATION_PREFIXES'=>'https://oauth-redirect.googleusercontent.com/r'],
+        ] as $environment) {
+            $this->withEnvironment($environment,function(): void {
+                try {
+                    Config::fromEnvironment();
+                    self::fail('Unsafe registration prefix accepted');
+                } catch (RuntimeException $e) {
+                    self::assertNotSame('Unsafe registration prefix accepted',$e->getMessage());
+                }
+            });
+        }
     }
 
     public function testBrokenOrMissingKeyPreventsStartup(): void

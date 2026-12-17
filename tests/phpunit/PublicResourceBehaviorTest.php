@@ -26,6 +26,8 @@ final class PublicResourceBehaviorTest extends TestCase
     private const WEB_REDIRECT = 'https://claude.ai/api/mcp/auth_callback';
     private const CODE = 'claude-code-synthetic';
     private const CODE_REDIRECT = 'http://localhost:33418/callback';
+    private const GEMINI_PREFIX = 'https://oauth-redirect.googleusercontent.com/r/';
+    private const GEMINI_REDIRECT = self::GEMINI_PREFIX.'user_bound_custom-mcp-0123456789abcdef';
 
     private string $sandbox;
     private Config $config;
@@ -55,7 +57,8 @@ final class PublicResourceBehaviorTest extends TestCase
         rmdir($this->sandbox);
     }
 
-    private function config(array $publicClients, ?string $publicResource = self::PUBLIC, ?string $key = null): Config
+    private function config(array $publicClients, ?string $publicResource = self::PUBLIC, ?string $key = null,
+        array $prefixes = [self::GEMINI_PREFIX]): Config
     {
         static $sharedKey = null;
         $sharedKey ??= random_bytes(32);
@@ -71,6 +74,7 @@ final class PublicResourceBehaviorTest extends TestCase
             false,
             $publicClients === [] ? null : $publicResource,
             $publicClients,
+            $publicClients === [] ? [] : $prefixes,
         );
     }
 
@@ -275,5 +279,66 @@ final class PublicResourceBehaviorTest extends TestCase
         $this->oauth->authorizationError([
             'client_id'=>self::WEB,'redirect_uri'=>'https://attacker.example.invalid/cb','state'=>'synthetic-state-1234567890',
         ]);
+    }
+
+    public function testRegisteredGeminiClientGetsPublicTokensAndRefreshes(): void
+    {
+        self::assertSame('https://accounting.example.invalid/mcp-auth/register',
+            $this->oauth->metadata()['registration_endpoint']);
+        $client = $this->oauth->register(['redirect_uris'=>[
+            'https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef',
+            self::GEMINI_REDIRECT,
+        ]]);
+        self::assertSame([self::GEMINI_REDIRECT],$client['redirect_uris']);
+        self::assertSame('none',$client['token_endpoint_auth_method']);
+        $id = $client['client_id'];
+        $issued = $this->exchange($id,self::GEMINI_REDIRECT,$this->authorize($id,self::GEMINI_REDIRECT));
+        self::assertSame(self::PUBLIC,self::claims($issued['access_token'])['aud']);
+        self::assertSame($this->store->subject('reader@example.invalid'),
+            $this->oauth->bearer('Bearer '.$issued['access_token'],self::PUBLIC));
+        $refreshed = $this->oauth->token(['grant_type'=>'refresh_token','client_id'=>$id,
+            'refresh_token'=>$issued['refresh_token']]);
+        self::assertSame(self::PUBLIC,self::claims($refreshed['access_token'])['aud']);
+    }
+
+    public static function unsafeRegistrations(): array
+    {
+        return [
+            'foreign host' => [['redirect_uris'=>['https://attacker.example.invalid/r/x']]],
+            'prefix only' => [['redirect_uris'=>[self::GEMINI_PREFIX]]],
+            'query' => [['redirect_uris'=>[self::GEMINI_REDIRECT.'?next=https://attacker.example.invalid']]],
+            'dot segment' => [['redirect_uris'=>[self::GEMINI_PREFIX.'../../attacker']]],
+            'no list' => [['redirect_uris'=>self::GEMINI_REDIRECT]],
+        ];
+    }
+
+    #[DataProvider('unsafeRegistrations')]
+    public function testRegistrationRefusesRedirectsOutsideTheConfiguredPrefixes(array $metadata): void
+    {
+        $this->expectException(RuntimeException::class);
+        $this->oauth->register($metadata);
+    }
+
+    public function testRegisteredClientIdCannotBeForgedOrReusedWhenDisabled(): void
+    {
+        $id = $this->oauth->register(['redirect_uris'=>[self::GEMINI_REDIRECT]])['client_id'];
+        $forged = explode('.',$id);
+        $forged[1] = rtrim(strtr(base64_encode(self::GEMINI_PREFIX.'other'),'+/','-_'),'=');
+        foreach ([
+            [$this->oauth, implode('.',$forged), self::GEMINI_PREFIX.'other'],
+            [$this->broker($this->config([self::WEB=>self::WEB_REDIRECT],prefixes: [])), $id, self::GEMINI_REDIRECT],
+            [$this->broker($this->config([self::WEB=>self::WEB_REDIRECT],key: random_bytes(32))), $id, self::GEMINI_REDIRECT],
+        ] as [$oauth, $client, $redirect]) {
+            try {
+                $oauth->start(['response_type'=>'code','client_id'=>$client,'redirect_uri'=>$redirect,
+                    'scope'=>'mcp:read','code_challenge_method'=>'S256','code_challenge'=>$this->challenge(),
+                    'state'=>'synthetic-state-1234567890'],'synthetic-ip');
+                self::fail('A forged or disabled registration started a login');
+            } catch (RuntimeException $e) {
+                self::assertNotSame('A forged or disabled registration started a login',$e->getMessage());
+            }
+        }
+        self::assertArrayNotHasKey('registration_endpoint',
+            $this->broker($this->config([self::WEB=>self::WEB_REDIRECT],prefixes: []))->metadata());
     }
 }

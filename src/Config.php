@@ -21,6 +21,8 @@ final readonly class Config
         public ?string $publicResource = null,
         /** @var array<string,string> client ID => exact redirect URI, bound to $publicResource. */
         public array $publicClients = [],
+        /** @var list<string> HTTPS prefixes a registered (RFC 7591) redirect URI must start with. */
+        public array $registrationPrefixes = [],
     ) {}
 
     public static function fromEnvironment(): self
@@ -63,13 +65,43 @@ final readonly class Config
             }
         }
         [$publicResource, $publicClients] = self::publicProfile($issuer, $resource, $clientId);
+        $prefixes = self::registrationPrefixes($publicResource);
         if (!is_dir($dataDir) && !mkdir($dataDir, 0700, true) && !is_dir($dataDir)) {
             throw new RuntimeException('Cannot create private data directory');
         }
         @chmod($dataDir, 0700);
         return new self($base, $issuer, $resource, $clientId, $redirect, $dataDir, $decoded,
             array_values(array_filter(array_map('trim', explode(',', getenv('MCP_ALLOWED_HOSTS') ?: 'localhost,127.0.0.1,nginx')))), $testInsecure,
-            $publicResource, $publicClients);
+            $publicResource, $publicClients, $prefixes);
+    }
+
+    /**
+     * Optional dynamic registration for clients whose redirect URI is per user,
+     * such as Gemini (https://oauth-redirect.googleusercontent.com/r/).
+     *
+     * @return list<string>
+     */
+    private static function registrationPrefixes(?string $publicResource): array
+    {
+        $value = trim((string) getenv('MCP_PUBLIC_OAUTH_REGISTRATION_PREFIXES'));
+        if ($value === '') {
+            return [];
+        }
+        if ($publicResource === null) {
+            throw new RuntimeException('Dynamic registration needs the public MCP resource');
+        }
+        $prefixes = array_map('trim', explode(',', $value));
+        foreach ($prefixes as $prefix) {
+            $parts = parse_url($prefix);
+            if (!is_array($parts) || ($parts['scheme'] ?? '') !== 'https'
+                || !preg_match('/^[a-z0-9.-]+$/D', (string) ($parts['host'] ?? ''))
+                || isset($parts['port']) || isset($parts['user']) || isset($parts['pass'])
+                || isset($parts['query']) || isset($parts['fragment'])
+                || !preg_match('~^/(?:[A-Za-z0-9._-]+/)+$~D', (string) ($parts['path'] ?? ''))) {
+                throw new RuntimeException('Registration prefixes must be https://host/path/');
+            }
+        }
+        return $prefixes;
     }
 
     /**
