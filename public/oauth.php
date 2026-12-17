@@ -106,6 +106,22 @@ try {
         header('Location: '.$url,true,303);
         exit;
     }
+    if ($path === $issuerPath.'/register' && $method === 'POST' && $config->registrationPrefixes !== []) {
+        header('Content-Type: application/json');
+        header('Cache-Control: no-store');
+        $body = file_get_contents('php://input', false, null, 0, 8193);
+        try {
+            if (!is_string($body) || strlen($body) > 8192) throw new RuntimeException('invalid_client_metadata');
+            $client = $oauth->register((array) json_decode($body, true, 8, JSON_THROW_ON_ERROR));
+        } catch (Throwable) {
+            http_response_code(400);
+            echo json_encode(['error'=>'invalid_redirect_uri'],JSON_THROW_ON_ERROR);
+            exit;
+        }
+        http_response_code(201);
+        echo json_encode($client,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES);
+        exit;
+    }
     if ($path === $issuerPath.'/token' && $method === 'POST') {
         if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 8192) throw new RuntimeException('Token request too large');
         header('Content-Type: application/json');

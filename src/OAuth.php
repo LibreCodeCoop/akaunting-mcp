@@ -27,7 +27,54 @@ final class OAuth
             'code_challenge_methods_supported'=>['S256'],
             'token_endpoint_auth_methods_supported'=>['none'],
             'scopes_supported'=>['mcp:read'],
+        ] + ($this->config->registrationPrefixes === [] ? [] : ['registration_endpoint'=>$this->config->issuer.'/register']);
+    }
+
+    /**
+     * Stateless RFC 7591 registration: the client ID carries one allowed redirect
+     * URI and an HMAC over it, so nothing is stored and nothing can be altered.
+     */
+    public function register(array $metadata): array
+    {
+        $uris = $metadata['redirect_uris'] ?? null;
+        $redirect = null;
+        foreach (is_array($uris) ? $uris : [] as $uri) {
+            if (is_string($uri) && $this->registrable($uri)) {
+                $redirect = $uri;
+                break;
+            }
+        }
+        if ($redirect === null) {
+            throw new RuntimeException('invalid_redirect_uri');
+        }
+        $encoded = self::b64url($redirect);
+        return [
+            'client_id'=>'dcr.'.$encoded.'.'.$this->registrationMac($encoded),
+            'client_id_issued_at'=>time(),
+            'redirect_uris'=>[$redirect],
+            'token_endpoint_auth_method'=>'none',
+            'grant_types'=>['authorization_code','refresh_token'],
+            'response_types'=>['code'],
+            'scope'=>'mcp:read',
         ];
+    }
+
+    private function registrable(string $uri): bool
+    {
+        if (strlen($uri) > 512 || preg_match('/[\s#?\\\\]|\.\./', $uri)) {
+            return false;
+        }
+        foreach ($this->config->registrationPrefixes as $prefix) {
+            if (str_starts_with($uri, $prefix) && strlen($uri) > strlen($prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function registrationMac(string $encoded): string
+    {
+        return self::b64url(substr(hash_hmac('sha256', 'dcr|'.$encoded, $this->config->encryptionKey, true), 0, 16));
     }
 
     public function protectedMetadata(?string $resource = null): array
@@ -343,6 +390,14 @@ final class OAuth
         if (is_string($id) && $this->config->publicResource !== null) {
             foreach ($this->config->publicClients as $known => $redirect) {
                 if (hash_equals((string) $known, $id)) {
+                    return ['id'=>$id, 'redirect'=>$redirect, 'resource'=>$this->config->publicResource];
+                }
+            }
+            $parts = explode('.', $id);
+            if (count($parts) === 3 && $parts[0] === 'dcr' && $this->config->registrationPrefixes !== []
+                && hash_equals($this->registrationMac($parts[1]), $parts[2])) {
+                $redirect = base64_decode(strtr($parts[1], '-_', '+/'), true);
+                if (is_string($redirect) && $this->registrable($redirect)) {
                     return ['id'=>$id, 'redirect'=>$redirect, 'resource'=>$this->config->publicResource];
                 }
             }
