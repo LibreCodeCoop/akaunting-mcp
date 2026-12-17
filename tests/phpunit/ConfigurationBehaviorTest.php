@@ -114,7 +114,8 @@ final class ConfigurationBehaviorTest extends TestCase
         $this->withEnvironment([
             'MCP_PUBLIC_RESOURCE_URI'=>'https://accounting.example.invalid/akaunting-mcp/mcp',
             'MCP_PUBLIC_OAUTH_CLIENTS'=>'claude-web-synthetic=https://claude.ai/api/mcp/auth_callback,'
-                .' claude-code-synthetic=http://localhost:33418/callback',
+                .' claude-code-synthetic=http://localhost:33418/callback,'
+                .'gemini-cli-synthetic=http://127.0.0.1:33418/oauth/callback',
         ],function(): void {
             $config=Config::fromEnvironment();
             // The tunnel resource required in production is unchanged.
@@ -123,6 +124,7 @@ final class ConfigurationBehaviorTest extends TestCase
             self::assertSame([
                 'claude-web-synthetic'=>'https://claude.ai/api/mcp/auth_callback',
                 'claude-code-synthetic'=>'http://localhost:33418/callback',
+                'gemini-cli-synthetic'=>'http://127.0.0.1:33418/oauth/callback',
             ],$config->publicClients);
         });
     }
@@ -146,6 +148,7 @@ final class ConfigurationBehaviorTest extends TestCase
             'entry without redirect' => [$resource,'claude-web-synthetic'],
             'plain HTTP remote redirect' => [$resource,'claude-web-synthetic=http://claude.ai/api/mcp/auth_callback'],
             'loopback without fixed port' => [$resource,'claude-code-synthetic=http://localhost/callback'],
+            'loopback other path' => [$resource,'claude-code-synthetic=http://localhost:33418/cb'],
             'loopback privileged port' => [$resource,'claude-code-synthetic=http://localhost:80/callback'],
             'loopback other path' => [$resource,'claude-code-synthetic=http://localhost:33418/other'],
             'non-loopback HTTP host' => [$resource,'claude-code-synthetic=http://192.0.2.1:33418/callback'],
